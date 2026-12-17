@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from datetime import date
 from pathlib import Path
@@ -14,7 +15,6 @@ from hindsight_client import Hindsight
 
 logger = logging.getLogger(__name__)
 
-BANK = "brand-main"
 HINDSIGHT_TIMEOUT_SECONDS = 60.0
 
 _STOPWORDS = {
@@ -23,6 +23,7 @@ _STOPWORDS = {
     "what", "which", "with",
 }
 
+_lock = threading.Lock()
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hindsight")
 _client: Hindsight | None = None
 _client_config: tuple[str, str | None] | None = None
@@ -31,9 +32,11 @@ hs_ok: bool = False
 
 def load_env_file(env_path: str | Path | None = None) -> None:
     """Load key=value pairs from .env into os.environ if not already set."""
+    root = Path(__file__).resolve().parent
     candidates = [Path(env_path)] if env_path else [
-        Path(__file__).resolve().parent / ".env",
-        Path(__file__).resolve().parent.parent / ".env",
+        root / ".env",
+        root.parent / ".env",
+        root.parent / "CreatorPilot-AI" / ".env",
     ]
     for path in candidates:
         if not path.is_file():
@@ -50,6 +53,15 @@ def load_env_file(env_path: str | Path | None = None) -> None:
         break
 
 
+def get_bank_id() -> str:
+    """Return the configured Hindsight memory bank id."""
+    load_env_file()
+    return (os.getenv("HINDSIGHT_BANK") or "CREATORPILOTAI").strip() or "CREATORPILOTAI"
+
+
+BANK = get_bank_id()
+
+
 def _get_hindsight_config() -> tuple[str, str | None]:
     """Read Hindsight connection config from environment."""
     load_env_file()
@@ -60,11 +72,23 @@ def _get_hindsight_config() -> tuple[str, str | None]:
     return base_url, api_key
 
 
+def _set_hs_ok(value: bool) -> None:
+    """Thread-safely update the Hindsight health flag."""
+    global hs_ok
+    with _lock:
+        hs_ok = value
+
+
 def _get_client() -> Hindsight:
     """Lazily initialize the Hindsight client inside the single worker thread."""
     global _client, _client_config
     config = _get_hindsight_config()
     if _client is None or _client_config != config:
+        if _client is not None:
+            try:
+                _client.close()
+            except Exception:
+                pass
         base_url, api_key = config
         kwargs: dict[str, Any] = {
             "base_url": base_url,
@@ -77,34 +101,41 @@ def _get_client() -> Hindsight:
     return _client
 
 
-def _reset_executor() -> None:
+def _reset_executor(expected_executor: ThreadPoolExecutor) -> None:
     """Replace the single-thread executor if a call times out so future calls aren't wedged."""
     global _executor, _client, _client_config
-    old_executor = _executor
-    _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hindsight")
-    _client = None
-    _client_config = None
+    with _lock:
+        if _executor is not expected_executor:
+            return
+        old_executor = _executor
+        _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hindsight")
+        _client = None
+        _client_config = None
     old_executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _run_in_worker(fn: Any, *args: Any, **kwargs: Any) -> Any:
     """Run a Hindsight SDK call on the dedicated single-thread executor with a 60s timeout."""
-    future = _executor.submit(fn, *args, **kwargs)
+    with _lock:
+        executor = _executor
+    future = executor.submit(fn, *args, **kwargs)
     try:
         return future.result(timeout=HINDSIGHT_TIMEOUT_SECONDS)
     except FuturesTimeoutError:
-        _reset_executor()
+        _reset_executor(executor)
         raise TimeoutError(f"Hindsight call timed out after {HINDSIGHT_TIMEOUT_SECONDS:.0f}s")
 
 
 def get_memory_engine() -> str:
     """Return the active memory engine label for /api/stats."""
-    return "Hindsight" if hs_ok else "local fallback"
+    with _lock:
+        return "Hindsight" if hs_ok else "local fallback"
 
 
 def is_hindsight_ok() -> bool:
     """Return whether the last Hindsight operation succeeded."""
-    return hs_ok
+    with _lock:
+        return hs_ok
 
 
 def extract_recall_texts(response: Any) -> list[str]:
@@ -186,22 +217,26 @@ def retain_fact(
     context: str = "",
     timestamp: str | None = None,
     facts_mirror: list[dict[str, str]] | None = None,
+    force: bool = False,
 ) -> bool:
     """Retain one fact in Hindsight and optionally append to the local facts mirror."""
-    global hs_ok
     cleaned = (text or "").strip()
     if not cleaned:
         return False
 
     if facts_mirror is not None:
         existing = {str(f.get("text", "")).strip() for f in facts_mirror}
+        if cleaned in existing and not force:
+            return is_hindsight_ok()
         if cleaned not in existing:
             fact_date = (timestamp or date.today().isoformat())[:10]
             facts_mirror.append({"t": fact_date, "text": cleaned})
 
+    bank_id = get_bank_id()
+
     def _op() -> Any:
         client = _get_client()
-        kwargs: dict[str, Any] = {"bank_id": BANK, "content": cleaned}
+        kwargs: dict[str, Any] = {"bank_id": bank_id, "content": cleaned}
         if context:
             kwargs["context"] = context
         if timestamp:
@@ -210,26 +245,27 @@ def retain_fact(
 
     try:
         _run_in_worker(_op)
-        hs_ok = True
+        _set_hs_ok(True)
         return True
     except Exception as exc:
-        hs_ok = False
+        _set_hs_ok(False)
         logger.warning("Hindsight retain failed; using local mirror: %s", exc)
         return False
 
 
 def recall_raw(query: str) -> Any:
     """Run raw Hindsight recall inside the single-thread executor (raises on failure)."""
-    global hs_ok
     cleaned_query = (query or "").strip()
     if not cleaned_query:
-        return None
+        raise ValueError("Recall query must not be empty.")
+
+    bank_id = get_bank_id()
 
     def _op() -> Any:
-        return _get_client().recall(bank_id=BANK, query=cleaned_query)
+        return _get_client().recall(bank_id=bank_id, query=cleaned_query)
 
     resp = _run_in_worker(_op)
-    hs_ok = True
+    _set_hs_ok(True)
     return resp
 
 
@@ -239,58 +275,67 @@ def recall_facts(
     limit: int = 8,
 ) -> list[str]:
     """Recall relevant facts from Hindsight, falling back to local keyword overlap on error."""
-    global hs_ok
+    if not (query or "").strip():
+        return local_recall("", facts_mirror or [], limit=limit)
     try:
         resp = recall_raw(query)
         texts = extract_recall_texts(resp)
-        hs_ok = True
+        _set_hs_ok(True)
         return texts[:limit]
     except Exception as exc:
-        hs_ok = False
+        _set_hs_ok(False)
         logger.warning("Hindsight recall failed; using local fallback: %s", exc)
         return local_recall(query, facts_mirror or [], limit=limit)
 
 
 def reflect_raw(query: str) -> Any:
     """Run raw Hindsight reflect inside the single-thread executor (raises on failure)."""
-    global hs_ok
     cleaned_query = (query or "").strip()
     if not cleaned_query:
-        return None
+        raise ValueError("Reflect query must not be empty.")
+
+    bank_id = get_bank_id()
 
     def _op() -> Any:
-        return _get_client().reflect(bank_id=BANK, query=cleaned_query)
+        return _get_client().reflect(bank_id=bank_id, query=cleaned_query)
 
     resp = _run_in_worker(_op)
-    hs_ok = True
+    _set_hs_ok(True)
     return resp
 
 
 def reflect_insights(query: str) -> str | None:
     """Synthesize insights via Hindsight reflect, returning None on failure."""
-    global hs_ok
+    if not (query or "").strip():
+        return None
     try:
         resp = reflect_raw(query)
         text = extract_reflect_text(resp)
         if text:
-            hs_ok = True
+            _set_hs_ok(True)
             return text
-        hs_ok = False
+        _set_hs_ok(False)
         return None
     except Exception as exc:
-        hs_ok = False
+        _set_hs_ok(False)
         logger.warning("Hindsight reflect failed: %s", exc)
         return None
 
 
 def close_client() -> None:
     """Close the Hindsight client inside its dedicated worker thread on shutdown."""
-    global _client, _client_config
-    if _client is not None:
-        client = _client
-        _client = None
-        _client_config = None
-        try:
-            _executor.submit(client.close).result(timeout=5)
-        except Exception:
-            pass
+    def _close() -> None:
+        global _client, _client_config
+        if _client is not None:
+            try:
+                _client.close()
+            finally:
+                _client = None
+                _client_config = None
+
+    with _lock:
+        executor = _executor
+    try:
+        executor.submit(_close).result(timeout=5)
+    except Exception:
+        pass
