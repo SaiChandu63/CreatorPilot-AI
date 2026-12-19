@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any, Iterator
 
-DATA_PATH = Path(__file__).resolve().parent / "data.json"
+_BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = (
+    Path(os.getenv("CREATORPILOT_DATA_DIR", "/tmp/creatorpilot")) / "data.json"
+    if os.getenv("VERCEL")
+    else _BASE_DIR / "data.json"
+)
 _data_lock = threading.RLock()
 
 

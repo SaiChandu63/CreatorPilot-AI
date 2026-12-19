@@ -1,7 +1,8 @@
-"""User registration, login, PBKDF2 password hashing, and session management."""
+"""User registration, login, PBKDF2 password hashing, and signed session management."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -23,10 +24,22 @@ PBKDF2_ITERATIONS = 200_000
 
 _auth_lock = threading.RLock()
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_EPHEMERAL_SECRET = secrets.token_hex(32)
+
+
+def _signing_secret() -> bytes:
+    """Return an HMAC key for signed session tokens (consistent across serverless instances when env is set)."""
+    raw = (
+        os.getenv("SESSION_SECRET")
+        or os.getenv("HINDSIGHT_API_KEY")
+        or os.getenv("GROQ_API_KEY")
+        or _EPHEMERAL_SECRET
+    )
+    return hashlib.sha256(raw.encode("utf-8")).digest()
 
 
 def _users_path() -> Path:
-    """Keep user accounts adjacent to analytics.DATA_PATH so temp-dir tests stay isolated."""
+    """Keep user accounts adjacent to analytics.DATA_PATH so temp-dir tests and Vercel /tmp stay consistent."""
     return Path(analytics.DATA_PATH).parent / "users.json"
 
 
@@ -34,14 +47,15 @@ def _load_store() -> dict[str, Any]:
     path = _users_path()
     with _auth_lock:
         if not path.is_file():
-            return {"users": [], "sessions": {}}
+            return {"users": [], "sessions": {}, "revoked": {}}
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {"users": [], "sessions": {}}
+            return {"users": [], "sessions": {}, "revoked": {}}
         users = raw.get("users") if isinstance(raw.get("users"), list) else []
         sessions = raw.get("sessions") if isinstance(raw.get("sessions"), dict) else {}
-        return {"users": users, "sessions": sessions}
+        revoked = raw.get("revoked") if isinstance(raw.get("revoked"), dict) else {}
+        return {"users": users, "sessions": sessions, "revoked": revoked}
 
 
 def _save_store(store: dict[str, Any]) -> None:
@@ -79,6 +93,19 @@ def _public_user(user: dict[str, Any]) -> dict[str, Any]:
         "name": user["name"],
         "email": user["email"],
     }
+
+
+def _b64_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64_decode(raw: str) -> bytes:
+    pad = "=" * (-len(raw) % 4)
+    return base64.urlsafe_b64decode(raw + pad)
+
+
+def _sign_payload(payload_b64: str) -> str:
+    return hmac.new(_signing_secret(), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def normalize_email(email: str) -> str:
@@ -126,32 +153,53 @@ def authenticate_user(email: str, password: str) -> dict[str, Any]:
 
 
 def create_session(user: dict[str, Any]) -> str:
-    """Issue and persist a new opaque session token."""
-    token = secrets.token_urlsafe(32)
+    """Issue a signed session token and record it in the session store."""
     now = int(time.time())
+    exp = now + SESSION_TTL_SECONDS
+    jti = secrets.token_hex(12)
+    payload = {
+        "uid": user["id"],
+        "name": user["name"],
+        "email": user["email"],
+        "exp": exp,
+        "jti": jti,
+    }
+    payload_b64 = _b64_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    token = f"{payload_b64}.{_sign_payload(payload_b64)}"
+
     with _auth_lock:
         store = _load_store()
-        # Prune expired sessions opportunistically.
         store["sessions"] = {
             k: v for k, v in store["sessions"].items() if int(v.get("expires_at", 0)) > now
         }
-        store["sessions"][token] = {
-            "user_id": user["id"],
-            "expires_at": now + SESSION_TTL_SECONDS,
+        store["revoked"] = {
+            k: v for k, v in store.get("revoked", {}).items() if int(v) > now
         }
+        store["sessions"][jti] = {"user_id": user["id"], "expires_at": exp}
         _save_store(store)
     return token
 
 
 def revoke_session(token: str | None) -> None:
-    """Delete a session token on sign-out."""
-    if not token:
+    """Revoke a session token on sign-out."""
+    if not token or "." not in token:
+        return
+    payload_b64, sig = token.split(".", 1)
+    if not hmac.compare_digest(_sign_payload(payload_b64), sig):
+        return
+    try:
+        payload = json.loads(_b64_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        return
+    jti = str(payload.get("jti") or "")
+    exp = int(payload.get("exp", 0))
+    if not jti:
         return
     with _auth_lock:
         store = _load_store()
-        if token in store["sessions"]:
-            del store["sessions"][token]
-            _save_store(store)
+        store["sessions"].pop(jti, None)
+        store.setdefault("revoked", {})[jti] = exp
+        _save_store(store)
 
 
 def extract_token(
@@ -168,22 +216,37 @@ def extract_token(
 
 
 def get_user_for_token(token: str | None) -> dict[str, Any] | None:
-    """Resolve a session token to a public user dict, or None if missing/expired."""
-    if not token:
+    """Verify a signed session token (and check local revocation), returning user or None."""
+    if not token or "." not in token:
         return None
+    payload_b64, sig = token.split(".", 1)
+    if not hmac.compare_digest(_sign_payload(payload_b64), sig):
+        return None
+    try:
+        payload = json.loads(_b64_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        return None
+
     now = int(time.time())
+    if int(payload.get("exp", 0)) <= now:
+        return None
+    jti = str(payload.get("jti") or "")
     with _auth_lock:
         store = _load_store()
-        sess = store["sessions"].get(token)
-        if not sess:
+        if jti and jti in store.get("revoked", {}):
             return None
-        if int(sess.get("expires_at", 0)) <= now:
-            del store["sessions"][token]
-            _save_store(store)
-            return None
-        user_id = sess.get("user_id")
+        user_id = payload.get("uid")
         user = next((u for u in store["users"] if u.get("id") == user_id), None)
-        return _public_user(user) if user else None
+        if user:
+            return _public_user(user)
+    # Fallback to verified signed claims (keeps sessions alive across serverless cold starts).
+    if payload.get("uid") is not None and payload.get("email"):
+        return {
+            "id": payload["uid"],
+            "name": str(payload.get("name") or "User"),
+            "email": str(payload["email"]),
+        }
+    return None
 
 
 def optional_user(
