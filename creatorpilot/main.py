@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 import analytics
@@ -168,6 +168,11 @@ def serve_home():
     )
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon() -> Response:
+    return Response(status_code=204)
+
+
 @app.get("/api/brand")
 def get_brand() -> dict[str, str]:
     return analytics.load_data()["brand"]
@@ -287,6 +292,7 @@ def update_campaign_results(campaign_id: int, payload: CampaignResultsIn) -> dic
 @app.get("/api/stats")
 def get_stats() -> dict[str, Any]:
     data = analytics.load_data()
+    memory.ensure_hindsight_status()
     return analytics.compute_stats(data, memory.get_memory_engine())
 
 
@@ -336,29 +342,40 @@ def seed_demo_data() -> dict[str, Any]:
     data["brand"] = copy.deepcopy(analytics.SEED_BRAND)
     data["campaigns"] = copy.deepcopy(analytics.SEED_CAMPAIGNS)
 
-    memory.retain_fact(
-        analytics.format_brand_fact(data["brand"], on_date="2026-12-01"),
-        context="brand_profile",
-        timestamp="2026-12-01T10:00:00Z",
-        facts_mirror=data["facts"],
-    )
-    for camp in data["campaigns"]:
-        memory.retain_fact(
-            analytics.format_campaign_result_fact(camp),
-            context="campaign_result",
-            timestamp=f"{camp['date']}T12:00:00Z",
-            facts_mirror=data["facts"],
-        )
-
-    pref = analytics.SEED_PREFERENCE
-    memory.retain_fact(
-        analytics.format_preference_fact(
-            pref["kind"], pref["text"], pref["liked"], pref["reason"], on_date=pref["date"]
+    seed_items = [
+        (
+            analytics.format_brand_fact(data["brand"], on_date="2026-12-01"),
+            "brand_profile",
+            "2026-12-01T10:00:00Z",
         ),
-        context="preference",
-        timestamp=f"{pref['date']}T15:00:00Z",
-        facts_mirror=data["facts"],
+        *[
+            (
+                analytics.format_campaign_result_fact(camp),
+                "campaign_result",
+                f"{camp['date']}T12:00:00Z",
+            )
+            for camp in data["campaigns"]
+        ],
+    ]
+    pref = analytics.SEED_PREFERENCE
+    seed_items.append(
+        (
+            analytics.format_preference_fact(
+                pref["kind"], pref["text"], pref["liked"], pref["reason"], on_date=pref["date"]
+            ),
+            "preference",
+            f"{pref['date']}T15:00:00Z",
+        )
     )
+
+    hindsight_up = True
+    for text, ctx, ts in seed_items:
+        if hindsight_up:
+            hindsight_up = memory.retain_fact(
+                text, context=ctx, timestamp=ts, facts_mirror=data["facts"]
+            )
+        else:
+            data["facts"].append({"t": ts[:10], "text": text})
 
     analytics.save_data(data)
     return analytics.compute_stats(data, memory.get_memory_engine())

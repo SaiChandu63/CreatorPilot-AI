@@ -28,8 +28,9 @@ RULES = (
 
 
 def _strip_think_tags(text: str) -> str:
-    """Remove any <think>...</think> reasoning tags if a model emits them."""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    """Remove any <think>...</think> reasoning tags and normalize leading **Why:** formatting."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"(?im)^\*{1,2}why:\*{1,2}\s*", "Why: ", cleaned)
     return cleaned.strip()
 
 

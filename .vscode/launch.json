@@ -1,0 +1,27 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run CreatorPilot AI (FastAPI)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}\\creatorpilot\\.venv\\Scripts\\python.exe",
+      "module": "uvicorn",
+      "args": [
+        "main:app",
+        "--app-dir",
+        "creatorpilot",
+        "--reload",
+        "--reload-dir",
+        "creatorpilot",
+        "--reload-exclude",
+        "data.json",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000"
+      ],
+      "justMyCode": true
+    }
+  ]
+}

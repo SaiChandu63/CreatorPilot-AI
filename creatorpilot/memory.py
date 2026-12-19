@@ -28,6 +28,7 @@ _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hindsight")
 _client: Hindsight | None = None
 _client_config: tuple[str, str | None] | None = None
 hs_ok: bool = False
+_hs_probed: bool = False
 
 
 def load_env_file(env_path: str | Path | None = None) -> None:
@@ -74,9 +75,36 @@ def _get_hindsight_config() -> tuple[str, str | None]:
 
 def _set_hs_ok(value: bool) -> None:
     """Thread-safely update the Hindsight health flag."""
-    global hs_ok
+    global hs_ok, _hs_probed
     with _lock:
         hs_ok = value
+        _hs_probed = True
+
+
+def ensure_hindsight_status() -> bool:
+    """Probe Hindsight once on first status check so /api/stats is honest at startup."""
+    with _lock:
+        already_probed = _hs_probed
+        executor = _executor
+    if already_probed:
+        return is_hindsight_ok()
+
+    bank_id = get_bank_id()
+
+    def _probe() -> Any:
+        return _get_client().recall(bank_id=bank_id, query="brand", max_tokens=64)
+
+    try:
+        future = executor.submit(_probe)
+        future.result(timeout=8.0)
+        _set_hs_ok(True)
+    except FuturesTimeoutError:
+        _reset_executor(executor)
+        _set_hs_ok(False)
+    except Exception as exc:
+        _set_hs_ok(False)
+        logger.warning("Startup Hindsight probe failed; using local fallback: %s", exc)
+    return is_hindsight_ok()
 
 
 def _get_client() -> Hindsight:
@@ -325,13 +353,16 @@ def reflect_insights(query: str) -> str | None:
 def close_client() -> None:
     """Close the Hindsight client inside its dedicated worker thread on shutdown."""
     def _close() -> None:
-        global _client, _client_config
+        global _client, _client_config, _hs_probed
         if _client is not None:
             try:
                 _client.close()
             finally:
                 _client = None
                 _client_config = None
+                _hs_probed = False
+        else:
+            _hs_probed = False
 
     with _lock:
         executor = _executor

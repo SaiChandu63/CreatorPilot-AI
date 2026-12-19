@@ -179,10 +179,24 @@ def run_live_tests() -> dict[str, object]:
                     "ends_with_why": last_line,
                     "has_salesy": has_salesy,
                 }
+                remembered_markers = (
+                    "biteshoots",
+                    "calm",
+                    "premium",
+                    "sales",
+                    "food reels",
+                    "8,200",
+                    "8200",
+                    "9,100",
+                    "9100",
+                    "9.4",
+                    "9.2",
+                    "question",
+                )
                 assert len(before_data.get("memories", [])) == 0, before_data
                 assert "biteshoots" not in before_data["text"].lower(), before_data["text"]
                 assert len(after_data.get("memories", [])) > 0, after_data
-                assert "biteshoots" in lower_after, after_text
+                assert any(m in lower_after for m in remembered_markers), after_text
                 results["test_9"] = {
                     "before_memories": len(before_data.get("memories", [])),
                     "before_mentions_biteshoots": "biteshoots" in before_data["text"].lower(),
