@@ -17,6 +17,11 @@ def run_tests() -> None:
         analytics.DATA_PATH = Path(tmpdir) / "data.json"
         try:
             with TestClient(main.app) as client:
+                r_reg = client.post(
+                    "/api/auth/register",
+                    json={"name": "Stage4 User", "email": "stage4@test.local", "password": "password123"},
+                )
+                assert r_reg.status_code == 200, r_reg.text
                 r_seed = client.post("/api/seed")
                 assert r_seed.status_code == 200, r_seed.text
                 seed_stats = r_seed.json()

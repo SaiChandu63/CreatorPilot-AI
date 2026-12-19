@@ -9,11 +9,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 import analytics
+import auth
 import llm
 import memory
 
@@ -127,6 +128,32 @@ class CampaignResultsIn(BaseModel):
     saves: int = Field(..., ge=0)
 
 
+class RegisterIn(BaseModel):
+    name: str = Field(..., min_length=1)
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=6)
+
+    @field_validator("name")
+    @classmethod
+    def check_name(cls, v: str) -> str:
+        return _strip_required(v)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v: str) -> str:
+        return auth.normalize_email(v)
+
+
+class LoginIn(BaseModel):
+    email: str = Field(..., min_length=3)
+    password: str = Field(..., min_length=1)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, v: str) -> str:
+        return v.strip().lower()
+
+
 def _generate_with_memory(
     data: dict[str, Any],
     recall_query: str,
@@ -174,13 +201,63 @@ def favicon() -> Response:
     return Response(status_code=204)
 
 
+def _session_response(user: dict[str, Any], token: str) -> JSONResponse:
+    resp = JSONResponse({"ok": True, "user": user, "token": token})
+    resp.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=auth.SESSION_TTL_SECONDS,
+        path="/",
+    )
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me(user: dict[str, Any] | None = Depends(auth.optional_user)) -> dict[str, Any]:
+    return {"authenticated": user is not None, "user": user}
+
+
+@app.post("/api/auth/register")
+def auth_register(payload: RegisterIn) -> JSONResponse:
+    try:
+        user = auth.register_user(payload.name, payload.email, payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    token = auth.create_session(user)
+    return _session_response(user, token)
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginIn) -> JSONResponse:
+    user = auth.authenticate_user(payload.email, payload.password)
+    token = auth.create_session(user)
+    return _session_response(user, token)
+
+
+@app.post("/api/auth/logout")
+def auth_logout(
+    cp_session: str | None = Cookie(default=None),
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    token = auth.extract_token(cp_session, authorization)
+    auth.revoke_session(token)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
 @app.get("/api/brand")
-def get_brand() -> dict[str, str]:
+def get_brand(_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, str]:
     return analytics.load_data()["brand"]
 
 
 @app.post("/api/brand")
-def save_brand(payload: BrandIn) -> dict[str, str]:
+def save_brand(
+    payload: BrandIn,
+    _user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, str]:
     brand = payload.model_dump()
     fact = analytics.format_brand_fact(brand)
     with analytics.data_lock():
@@ -193,7 +270,10 @@ def save_brand(payload: BrandIn) -> dict[str, str]:
 
 
 @app.post("/api/script")
-def create_script(payload: GenerateIn) -> dict[str, Any]:
+def create_script(
+    payload: GenerateIn,
+    _user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     data = analytics.load_data()
     brand_tone = data["brand"].get("tone") if payload.use_memory else ""
     tone = payload.tone or brand_tone or "natural"
@@ -208,7 +288,10 @@ def create_script(payload: GenerateIn) -> dict[str, Any]:
 
 
 @app.post("/api/caption")
-def create_caption(payload: GenerateIn) -> dict[str, Any]:
+def create_caption(
+    payload: GenerateIn,
+    _user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     data = analytics.load_data()
     brand_tone = data["brand"].get("tone") if payload.use_memory else ""
     tone = payload.tone or brand_tone or "natural"
@@ -223,7 +306,10 @@ def create_caption(payload: GenerateIn) -> dict[str, Any]:
 
 
 @app.post("/api/chat")
-def chat_assistant(payload: ChatIn) -> dict[str, Any]:
+def chat_assistant(
+    payload: ChatIn,
+    _user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     data = analytics.load_data()
     task = (
         f"Answer the user's marketing question concisely and practically:\n{payload.message}\n\n"
@@ -233,7 +319,10 @@ def chat_assistant(payload: ChatIn) -> dict[str, Any]:
 
 
 @app.post("/api/feedback")
-def submit_feedback(payload: FeedbackIn) -> dict[str, Any]:
+def submit_feedback(
+    payload: FeedbackIn,
+    _user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     fact = analytics.format_preference_fact(
         payload.kind, payload.text, payload.liked, payload.reason
     )
@@ -250,12 +339,15 @@ def submit_feedback(payload: FeedbackIn) -> dict[str, Any]:
 
 
 @app.get("/api/campaigns")
-def list_campaigns() -> list[dict[str, Any]]:
+def list_campaigns(_user: dict[str, Any] = Depends(auth.require_user)) -> list[dict[str, Any]]:
     return analytics.load_data()["campaigns"]
 
 
 @app.post("/api/campaigns")
-def create_campaign(payload: CampaignIn) -> dict[str, Any]:
+def create_campaign(
+    payload: CampaignIn,
+    _user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     with analytics.data_lock():
         data = analytics.load_data()
         campaigns = data["campaigns"]
@@ -280,7 +372,11 @@ def create_campaign(payload: CampaignIn) -> dict[str, Any]:
 
 
 @app.post("/api/campaigns/{campaign_id}/results")
-def update_campaign_results(campaign_id: int, payload: CampaignResultsIn) -> dict[str, Any]:
+def update_campaign_results(
+    campaign_id: int,
+    payload: CampaignResultsIn,
+    _user: dict[str, Any] = Depends(auth.require_user),
+) -> dict[str, Any]:
     with analytics.data_lock():
         data = analytics.load_data()
         target = next((c for c in data["campaigns"] if int(c.get("id", -1)) == campaign_id), None)
@@ -299,7 +395,7 @@ def update_campaign_results(campaign_id: int, payload: CampaignResultsIn) -> dic
 
 
 @app.get("/api/stats")
-def get_stats() -> dict[str, Any]:
+def get_stats(_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
     if memory.ensure_hindsight_status():
         with analytics.data_lock():
             data = analytics.load_data()
@@ -311,7 +407,7 @@ def get_stats() -> dict[str, Any]:
 
 
 @app.get("/api/insights")
-def get_insights() -> dict[str, Any]:
+def get_insights(_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
     data = analytics.load_data()
     patterns = analytics.compute_patterns(data["campaigns"])
     if not data["campaigns"] and not data["facts"]:
@@ -337,7 +433,7 @@ def get_insights() -> dict[str, Any]:
 
 
 @app.get("/api/memory")
-def get_memory() -> dict[str, Any]:
+def get_memory(_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
     data = analytics.load_data()
     preferences = [
         f for f in data["facts"] if str(f.get("text", "")).startswith("PREFERENCE")
@@ -351,7 +447,7 @@ def get_memory() -> dict[str, Any]:
 
 
 @app.post("/api/seed")
-def seed_demo_data() -> dict[str, Any]:
+def seed_demo_data(_user: dict[str, Any] = Depends(auth.require_user)) -> dict[str, Any]:
     with analytics.data_lock():
         data = analytics.default_data()
         data["brand"] = copy.deepcopy(analytics.SEED_BRAND)

@@ -13,6 +13,21 @@ import main
 import memory
 
 
+def _register_and_login(client: TestClient, email: str = "demo@biteshoots.test") -> dict[str, object]:
+    """Verify unauthenticated protection, register a user, and keep session cookie active."""
+    assert client.get("/api/stats").status_code == 401
+    me_before = client.get("/api/auth/me").json()
+    assert me_before["authenticated"] is False
+
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"name": "Alex Demo", "email": email, "password": "password123"},
+    )
+    assert r_reg.status_code == 200, r_reg.text
+    assert client.get("/api/auth/me").json()["authenticated"] is True
+    return r_reg.json()
+
+
 def run_test_2_hindsight_stopped() -> dict[str, object]:
     """Test 2: With Hindsight unreachable, all endpoints return 200 and memory_engine == 'local fallback'."""
     orig_path = analytics.DATA_PATH
@@ -28,6 +43,7 @@ def run_test_2_hindsight_stopped() -> dict[str, object]:
         statuses: dict[str, int] = {}
         try:
             with TestClient(main.app) as client:
+                _register_and_login(client, "offline@biteshoots.test")
                 statuses["GET /"] = client.get("/").status_code
                 statuses["POST /api/seed"] = client.post("/api/seed").status_code
                 statuses["GET /api/brand"] = client.get("/api/brand").status_code
@@ -103,6 +119,36 @@ def run_live_tests() -> dict[str, object]:
         analytics.DATA_PATH = Path(tmpdir) / "data.json"
         try:
             with TestClient(main.app) as client:
+                # Auth flow test: register, duplicate 409, wrong password 401, logout -> 401, login -> 200
+                _register_and_login(client, "creator@biteshoots.test")
+                r_dup = client.post(
+                    "/api/auth/register",
+                    json={"name": "Dup", "email": "creator@biteshoots.test", "password": "password123"},
+                )
+                assert r_dup.status_code == 409, r_dup.text
+                r_bad_pw = client.post(
+                    "/api/auth/login",
+                    json={"email": "creator@biteshoots.test", "password": "wrongpassword"},
+                )
+                assert r_bad_pw.status_code == 401, r_bad_pw.text
+                r_out = client.post("/api/auth/logout")
+                assert r_out.status_code == 200, r_out.text
+                assert client.get("/api/stats").status_code == 401
+                assert client.get("/api/auth/me").json()["authenticated"] is False
+                r_in = client.post(
+                    "/api/auth/login",
+                    json={"email": "creator@biteshoots.test", "password": "password123"},
+                )
+                assert r_in.status_code == 200, r_in.text
+                assert client.get("/api/auth/me").json()["authenticated"] is True
+                results["auth_flow"] = {
+                    "register": 200,
+                    "duplicate_email": r_dup.status_code,
+                    "bad_password": r_bad_pw.status_code,
+                    "logout_revoked": True,
+                    "login": r_in.status_code,
+                }
+
                 # Empty state + validation check (Section 9)
                 empty_stats = client.get("/api/stats").json()
                 empty_insights = client.get("/api/insights").json()

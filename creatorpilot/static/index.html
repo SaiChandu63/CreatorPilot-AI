@@ -30,7 +30,74 @@
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       line-height: 1.5;
       min-height: 100vh;
+    }
+
+    .app-shell {
       display: flex;
+      min-height: 100vh;
+      width: 100%;
+    }
+
+    .auth-shell {
+      min-height: 100vh;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+
+    .auth-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 26px 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+
+    .auth-subtitle {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin: 6px 0 18px;
+    }
+
+    .auth-field {
+      margin-bottom: 14px;
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .user-chip {
+      padding: 8px 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .user-chip-name {
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .user-chip-email {
+      font-size: 0.78rem;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     :focus-visible {
@@ -493,7 +560,7 @@
 
     @media (max-width: 700px) {
       .compare-grid { grid-template-columns: 1fr; }
-      body { flex-direction: column; }
+      .app-shell { flex-direction: column; }
       .sidebar {
         width: 100%;
         border-right: none;
@@ -501,6 +568,14 @@
         padding: 12px;
         gap: 10px;
       }
+      .sidebar-footer {
+        margin-top: 0;
+        padding-top: 8px;
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .sidebar-footer .btn { width: auto !important; }
       .nav {
         flex-direction: row;
         overflow-x: auto;
@@ -516,6 +591,50 @@
   </style>
 </head>
 <body>
+  <section id="auth-view" class="auth-shell" style="display:none">
+    <div class="auth-card">
+      <div class="logo" style="padding:0;margin-bottom:4px">
+        <span class="logo-dot" aria-hidden="true"></span>
+        <span>CREATORPILOT</span>
+      </div>
+      <div class="auth-subtitle">Sign in or create an account to access your self-learning marketing workspace.</div>
+      <div id="err-auth" class="status-msg" role="alert"></div>
+      <div class="tabs" role="tablist" style="margin-bottom:16px">
+        <button id="auth-tab-login" class="tab-btn active" type="button" data-auth-tab="login">Sign In</button>
+        <button id="auth-tab-register" class="tab-btn" type="button" data-auth-tab="register">Create Account</button>
+      </div>
+
+      <div id="auth-panel-login" class="tab-panel active">
+        <div class="auth-field">
+          <label for="login-email">Email</label>
+          <input id="login-email" type="email" autocomplete="email" placeholder="you@studio.com" />
+        </div>
+        <div class="auth-field">
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="Enter your password" />
+        </div>
+        <button id="btn-login" class="btn" type="button" style="width:100%">Sign In</button>
+      </div>
+
+      <div id="auth-panel-register" class="tab-panel">
+        <div class="auth-field">
+          <label for="reg-name">Full Name</label>
+          <input id="reg-name" type="text" autocomplete="name" placeholder="e.g. Alex Rivera" />
+        </div>
+        <div class="auth-field">
+          <label for="reg-email">Email</label>
+          <input id="reg-email" type="email" autocomplete="email" placeholder="you@studio.com" />
+        </div>
+        <div class="auth-field">
+          <label for="reg-password">Password (min 6 characters)</label>
+          <input id="reg-password" type="password" autocomplete="new-password" placeholder="Create a password" />
+        </div>
+        <button id="btn-register" class="btn" type="button" style="width:100%">Create Account</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="app-shell" class="app-shell" style="display:none">
   <aside class="sidebar">
     <div class="logo">
       <span class="logo-dot" aria-hidden="true"></span>
@@ -530,6 +649,13 @@
       <button class="nav-btn" data-page="memory">Memory</button>
       <button class="nav-btn" data-page="campaigns">Campaigns</button>
     </nav>
+    <div class="sidebar-footer">
+      <div class="user-chip">
+        <div id="user-name" class="user-chip-name">User</div>
+        <div id="user-email" class="user-chip-email"></div>
+      </div>
+      <button id="btn-logout" class="btn btn-secondary btn-sm" type="button" style="width:100%">Sign out</button>
+    </div>
   </aside>
 
   <main class="main">
@@ -823,10 +949,12 @@
       </div>
     </section>
   </main>
+  </div>
 
   <script>
     const STORAGE_KEY = "cp_ui_state_v1";
     const state = {
+      user: null,
       activePage: "dashboard",
       lastScriptOn: "",
       lastScriptOnMemories: [],
@@ -920,11 +1048,14 @@
           $("caption-output").textContent = state.lastCaption;
           renderWhyPanel($("caption-why"), state.lastCaptionMemories, "No memories recalled yet.");
         }
+        $("chat-box").innerHTML = '<div class="bubble bot">Ask me what to film next, which hook style works best, or how to position your next campaign.</div>';
         if (Array.isArray(saved.chatHistory) && saved.chatHistory.length) {
           state.chatHistory = saved.chatHistory;
           state.chatHistory.forEach((item) => {
             appendChatExchange(item.msg, item.reply, item.memories || []);
           });
+        } else {
+          state.chatHistory = [];
         }
         if (saved.activePage && document.getElementById(`page-${saved.activePage}`)) {
           state.activePage = saved.activePage;
@@ -966,6 +1097,7 @@
 
     async function api(url, options = {}) {
       const res = await fetch(url, {
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", ...(options.headers || {}) },
         ...options,
       });
@@ -975,10 +1107,112 @@
       } catch (_) {
         data = null;
       }
+      if (res.status === 401 && !url.startsWith("/api/auth/")) {
+        showAuthScreen("Session expired. Please sign in again.", true);
+      }
       if (!res.ok) {
         throw new Error(formatErrorPayload(data, res.status));
       }
       return data;
+    }
+
+    function switchAuthTab(tab) {
+      $("auth-tab-login").classList.toggle("active", tab === "login");
+      $("auth-tab-register").classList.toggle("active", tab === "register");
+      $("auth-panel-login").classList.toggle("active", tab === "login");
+      $("auth-panel-register").classList.toggle("active", tab === "register");
+      showStatus("auth", "");
+    }
+
+    function showAuthScreen(message = "", isError = false) {
+      state.user = null;
+      $("app-shell").style.display = "none";
+      $("auth-view").style.display = "flex";
+      showStatus("auth", message, isError);
+    }
+
+    function enterApp(user) {
+      state.user = user;
+      $("user-name").textContent = user.name || "User";
+      $("user-email").textContent = user.email || "";
+      $("auth-view").style.display = "none";
+      $("app-shell").style.display = "flex";
+      restoreUIState();
+      syncScriptCompareLayout();
+      showPage(state.activePage);
+    }
+
+    async function handleLogin() {
+      showStatus("auth", "");
+      const btn = $("btn-login");
+      btn.disabled = true;
+      btn.textContent = "Signing in...";
+      try {
+        const res = await api("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({
+            email: $("login-email").value,
+            password: $("login-password").value,
+          }),
+        });
+        $("login-password").value = "";
+        enterApp(res.user);
+      } catch (err) {
+        showStatus("auth", err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sign In";
+      }
+    }
+
+    async function handleRegister() {
+      showStatus("auth", "");
+      const btn = $("btn-register");
+      btn.disabled = true;
+      btn.textContent = "Creating account...";
+      try {
+        const res = await api("/api/auth/register", {
+          method: "POST",
+          body: JSON.stringify({
+            name: $("reg-name").value,
+            email: $("reg-email").value,
+            password: $("reg-password").value,
+          }),
+        });
+        $("reg-password").value = "";
+        enterApp(res.user);
+      } catch (err) {
+        showStatus("auth", err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Create Account";
+      }
+    }
+
+    async function handleLogout() {
+      const btn = $("btn-logout");
+      btn.disabled = true;
+      try {
+        await api("/api/auth/logout", { method: "POST" });
+      } catch (_) {
+      } finally {
+        btn.disabled = false;
+      }
+      switchAuthTab("login");
+      showAuthScreen("Signed out successfully.", false);
+    }
+
+    async function bootstrapAuth() {
+      try {
+        const me = await api("/api/auth/me");
+        if (me && me.authenticated && me.user) {
+          enterApp(me.user);
+        } else {
+          showAuthScreen();
+        }
+      } catch (err) {
+        showAuthScreen(err.message, true);
+      }
     }
 
     function updateBadge(engine) {
@@ -1535,7 +1769,20 @@
       btn.addEventListener("click", () => showPage(btn.dataset.page));
     });
 
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
+    document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchAuthTab(btn.dataset.authTab));
+    });
+    $("btn-login").addEventListener("click", handleLogin);
+    $("login-password").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") handleLogin();
+    });
+    $("btn-register").addEventListener("click", handleRegister);
+    $("reg-password").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") handleRegister();
+    });
+    $("btn-logout").addEventListener("click", handleLogout);
+
+    document.querySelectorAll(".tab-btn:not([data-auth-tab])").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".tab-btn").forEach((t) => t.classList.remove("active"));
         document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
@@ -1591,9 +1838,7 @@
       if (btn) openResultsModal(btn.dataset.enterResults, btn.dataset.campName);
     });
 
-    restoreUIState();
-    syncScriptCompareLayout();
-    showPage(state.activePage);
+    bootstrapAuth();
   </script>
 </body>
 </html>
