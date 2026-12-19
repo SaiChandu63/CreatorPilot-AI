@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Any
 
 import httpx
@@ -13,6 +14,9 @@ import httpx
 from memory import load_env_file
 
 logger = logging.getLogger(__name__)
+
+_http_lock = threading.Lock()
+_http_client: httpx.Client | None = None
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 PRIMARY_MODEL = "openai/gpt-oss-120b"
@@ -58,6 +62,24 @@ def _extract_completion_text(payload: Any) -> str:
     return cleaned
 
 
+def _get_http_client() -> httpx.Client:
+    """Return a shared, thread-safe httpx.Client for Groq connection pooling."""
+    global _http_client
+    with _http_lock:
+        if _http_client is None or _http_client.is_closed:
+            _http_client = httpx.Client(timeout=GROQ_TIMEOUT_SECONDS)
+        return _http_client
+
+
+def close_http_client() -> None:
+    """Close the shared Groq httpx.Client on application shutdown."""
+    global _http_client
+    with _http_lock:
+        if _http_client is not None and not _http_client.is_closed:
+            _http_client.close()
+        _http_client = None
+
+
 def _call_model(
     api_key: str,
     model: str,
@@ -81,10 +103,10 @@ def _call_model(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    with httpx.Client(timeout=GROQ_TIMEOUT_SECONDS) as client:
-        response = client.post(GROQ_URL, headers=headers, json=body)
-        response.raise_for_status()
-        payload = response.json()
+    client = _get_http_client()
+    response = client.post(GROQ_URL, headers=headers, json=body)
+    response.raise_for_status()
+    payload = response.json()
     return _extract_completion_text(payload)
 
 

@@ -29,6 +29,7 @@ INSIGHTS_QUERY = (
 async def lifespan(_app: FastAPI):
     memory.load_env_file()
     yield
+    llm.close_http_client()
     memory.close_client()
 
 
@@ -180,12 +181,14 @@ def get_brand() -> dict[str, str]:
 
 @app.post("/api/brand")
 def save_brand(payload: BrandIn) -> dict[str, str]:
-    data = analytics.load_data()
     brand = payload.model_dump()
-    data["brand"] = brand
     fact = analytics.format_brand_fact(brand)
-    memory.retain_fact(fact, context="brand_profile", facts_mirror=data["facts"])
-    analytics.save_data(data)
+    with analytics.data_lock():
+        data = analytics.load_data()
+        data["brand"] = brand
+        memory.retain_fact(fact, context="brand_profile", facts_mirror=data["facts"])
+        memory.sync_pending_facts(data["facts"])
+        analytics.save_data(data)
     return brand
 
 
@@ -231,12 +234,14 @@ def chat_assistant(payload: ChatIn) -> dict[str, Any]:
 
 @app.post("/api/feedback")
 def submit_feedback(payload: FeedbackIn) -> dict[str, Any]:
-    data = analytics.load_data()
     fact = analytics.format_preference_fact(
         payload.kind, payload.text, payload.liked, payload.reason
     )
-    memory.retain_fact(fact, context="preference", facts_mirror=data["facts"])
-    analytics.save_data(data)
+    with analytics.data_lock():
+        data = analytics.load_data()
+        memory.retain_fact(fact, context="preference", facts_mirror=data["facts"])
+        memory.sync_pending_facts(data["facts"])
+        analytics.save_data(data)
     return {
         "ok": True,
         "fact": fact,
@@ -251,48 +256,57 @@ def list_campaigns() -> list[dict[str, Any]]:
 
 @app.post("/api/campaigns")
 def create_campaign(payload: CampaignIn) -> dict[str, Any]:
-    data = analytics.load_data()
-    campaigns = data["campaigns"]
-    next_id = max((int(c.get("id", 0)) for c in campaigns), default=0) + 1
-    campaign = {
-        "id": next_id,
-        "name": payload.name,
-        "format": payload.format,
-        "hook": payload.hook,
-        "topic": payload.topic,
-        "date": date.today().isoformat(),
-        "reach": None,
-        "engagement": None,
-        "saves": None,
-    }
-    campaigns.append(campaign)
-    fact = analytics.format_campaign_planned_fact(campaign)
-    memory.retain_fact(fact, context="campaign_planned", facts_mirror=data["facts"])
-    analytics.save_data(data)
+    with analytics.data_lock():
+        data = analytics.load_data()
+        campaigns = data["campaigns"]
+        next_id = max((int(c.get("id", 0)) for c in campaigns), default=0) + 1
+        campaign = {
+            "id": next_id,
+            "name": payload.name,
+            "format": payload.format,
+            "hook": payload.hook,
+            "topic": payload.topic,
+            "date": date.today().isoformat(),
+            "reach": None,
+            "engagement": None,
+            "saves": None,
+        }
+        campaigns.append(campaign)
+        fact = analytics.format_campaign_planned_fact(campaign)
+        memory.retain_fact(fact, context="campaign_planned", facts_mirror=data["facts"])
+        memory.sync_pending_facts(data["facts"])
+        analytics.save_data(data)
     return campaign
 
 
 @app.post("/api/campaigns/{campaign_id}/results")
 def update_campaign_results(campaign_id: int, payload: CampaignResultsIn) -> dict[str, Any]:
-    data = analytics.load_data()
-    target = next((c for c in data["campaigns"] if int(c.get("id", -1)) == campaign_id), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail=f"Campaign {campaign_id} not found")
+    with analytics.data_lock():
+        data = analytics.load_data()
+        target = next((c for c in data["campaigns"] if int(c.get("id", -1)) == campaign_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Campaign {campaign_id} not found")
 
-    target["reach"] = payload.reach
-    target["engagement"] = round(float(payload.engagement), 2)
-    target["saves"] = payload.saves
+        target["reach"] = payload.reach
+        target["engagement"] = round(float(payload.engagement), 2)
+        target["saves"] = payload.saves
 
-    fact = analytics.format_campaign_result_fact(target)
-    memory.retain_fact(fact, context="campaign_result", facts_mirror=data["facts"])
-    analytics.save_data(data)
+        fact = analytics.format_campaign_result_fact(target)
+        memory.retain_fact(fact, context="campaign_result", facts_mirror=data["facts"])
+        memory.sync_pending_facts(data["facts"])
+        analytics.save_data(data)
     return target
 
 
 @app.get("/api/stats")
 def get_stats() -> dict[str, Any]:
-    data = analytics.load_data()
-    memory.ensure_hindsight_status()
+    if memory.ensure_hindsight_status():
+        with analytics.data_lock():
+            data = analytics.load_data()
+            if memory.sync_pending_facts(data["facts"]):
+                analytics.save_data(data)
+    else:
+        data = analytics.load_data()
     return analytics.compute_stats(data, memory.get_memory_engine())
 
 
@@ -338,44 +352,38 @@ def get_memory() -> dict[str, Any]:
 
 @app.post("/api/seed")
 def seed_demo_data() -> dict[str, Any]:
-    data = analytics.default_data()
-    data["brand"] = copy.deepcopy(analytics.SEED_BRAND)
-    data["campaigns"] = copy.deepcopy(analytics.SEED_CAMPAIGNS)
+    with analytics.data_lock():
+        data = analytics.default_data()
+        data["brand"] = copy.deepcopy(analytics.SEED_BRAND)
+        data["campaigns"] = copy.deepcopy(analytics.SEED_CAMPAIGNS)
 
-    seed_items = [
-        (
-            analytics.format_brand_fact(data["brand"], on_date="2026-12-01"),
-            "brand_profile",
-            "2026-12-01T10:00:00Z",
-        ),
-        *[
-            (
-                analytics.format_campaign_result_fact(camp),
-                "campaign_result",
-                f"{camp['date']}T12:00:00Z",
-            )
-            for camp in data["campaigns"]
-        ],
-    ]
-    pref = analytics.SEED_PREFERENCE
-    seed_items.append(
-        (
-            analytics.format_preference_fact(
-                pref["kind"], pref["text"], pref["liked"], pref["reason"], on_date=pref["date"]
-            ),
-            "preference",
-            f"{pref['date']}T15:00:00Z",
+        seed_items = [
+            {
+                "text": analytics.format_brand_fact(data["brand"], on_date="2026-12-01"),
+                "context": "brand_profile",
+                "timestamp": "2026-12-01T10:00:00Z",
+            },
+            *[
+                {
+                    "text": analytics.format_campaign_result_fact(camp),
+                    "context": "campaign_result",
+                    "timestamp": f"{camp['date']}T12:00:00Z",
+                }
+                for camp in data["campaigns"]
+            ],
+        ]
+        pref = analytics.SEED_PREFERENCE
+        seed_items.append(
+            {
+                "text": analytics.format_preference_fact(
+                    pref["kind"], pref["text"], pref["liked"], pref["reason"], on_date=pref["date"]
+                ),
+                "context": "preference",
+                "timestamp": f"{pref['date']}T15:00:00Z",
+            }
         )
-    )
 
-    hindsight_up = True
-    for text, ctx, ts in seed_items:
-        if hindsight_up:
-            hindsight_up = memory.retain_fact(
-                text, context=ctx, timestamp=ts, facts_mirror=data["facts"]
-            )
-        else:
-            data["facts"].append({"t": ts[:10], "text": text})
-
-    analytics.save_data(data)
+        memory.clear_bank()
+        memory.retain_batch_facts(seed_items, facts_mirror=data["facts"])
+        analytics.save_data(data)
     return analytics.compute_stats(data, memory.get_memory_engine())

@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DATA_PATH = Path(__file__).resolve().parent / "data.json"
-_data_lock = threading.Lock()
+_data_lock = threading.RLock()
+
+
+@contextmanager
+def data_lock() -> Iterator[None]:
+    """Serialize read-modify-write transactions on data.json."""
+    with _data_lock:
+        yield
 
 EMPTY_BRAND: dict[str, str] = {
     "name": "",

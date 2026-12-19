@@ -244,21 +244,32 @@ def retain_fact(
     text: str,
     context: str = "",
     timestamp: str | None = None,
-    facts_mirror: list[dict[str, str]] | None = None,
+    facts_mirror: list[dict[str, Any]] | None = None,
     force: bool = False,
 ) -> bool:
-    """Retain one fact in Hindsight and optionally append to the local facts mirror."""
+    """Retain one fact in Hindsight and track sync state in the local facts mirror."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
 
+    target_entry: dict[str, Any] | None = None
     if facts_mirror is not None:
-        existing = {str(f.get("text", "")).strip() for f in facts_mirror}
-        if cleaned in existing and not force:
+        for entry in facts_mirror:
+            if str(entry.get("text", "")).strip() == cleaned:
+                target_entry = entry
+                break
+        if target_entry is not None and target_entry.get("synced", True) and not force:
             return is_hindsight_ok()
-        if cleaned not in existing:
+        if target_entry is None:
             fact_date = (timestamp or date.today().isoformat())[:10]
-            facts_mirror.append({"t": fact_date, "text": cleaned})
+            target_entry = {
+                "t": fact_date,
+                "text": cleaned,
+                "context": context,
+                "timestamp": timestamp or "",
+                "synced": False,
+            }
+            facts_mirror.append(target_entry)
 
     bank_id = get_bank_id()
 
@@ -274,10 +285,121 @@ def retain_fact(
     try:
         _run_in_worker(_op)
         _set_hs_ok(True)
+        if target_entry is not None:
+            target_entry["synced"] = True
         return True
     except Exception as exc:
         _set_hs_ok(False)
+        if target_entry is not None:
+            target_entry["synced"] = False
         logger.warning("Hindsight retain failed; using local mirror: %s", exc)
+        return False
+
+
+def retain_batch_facts(
+    items: list[dict[str, str]],
+    facts_mirror: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Retain multiple facts in a single Hindsight batch call, updating facts_mirror sync state."""
+    prepared: list[dict[str, Any]] = []
+    entries: list[dict[str, Any]] = []
+    for raw in items:
+        cleaned = (raw.get("text") or "").strip()
+        if not cleaned:
+            continue
+        ctx = (raw.get("context") or "").strip()
+        ts = (raw.get("timestamp") or "").strip()
+        entry: dict[str, Any] = {
+            "t": (ts or date.today().isoformat())[:10],
+            "text": cleaned,
+            "context": ctx,
+            "timestamp": ts,
+            "synced": False,
+        }
+        entries.append(entry)
+        if facts_mirror is not None:
+            facts_mirror.append(entry)
+        batch_item: dict[str, Any] = {"content": cleaned}
+        if ctx:
+            batch_item["context"] = ctx
+        if ts:
+            batch_item["timestamp"] = ts
+        prepared.append(batch_item)
+
+    if not prepared:
+        return False
+
+    bank_id = get_bank_id()
+
+    def _op() -> Any:
+        return _get_client().retain_batch(bank_id=bank_id, items=prepared)
+
+    try:
+        _run_in_worker(_op)
+        _set_hs_ok(True)
+        for entry in entries:
+            entry["synced"] = True
+        return True
+    except Exception as exc:
+        _set_hs_ok(False)
+        logger.warning("Hindsight batch retain failed; using local mirror: %s", exc)
+        return False
+
+
+def sync_pending_facts(facts_mirror: list[dict[str, Any]]) -> bool:
+    """Push any locally mirrored facts marked synced=False to Hindsight.
+
+    Returns True if facts_mirror was modified (so the caller should save data.json).
+    """
+    pending = [
+        f for f in facts_mirror
+        if f.get("synced") is False and str(f.get("text", "")).strip()
+    ]
+    if not pending:
+        return False
+
+    batch_items: list[dict[str, Any]] = []
+    for f in pending:
+        item: dict[str, Any] = {"content": str(f["text"]).strip()}
+        if f.get("context"):
+            item["context"] = str(f["context"])
+        if f.get("timestamp"):
+            item["timestamp"] = str(f["timestamp"])
+        batch_items.append(item)
+
+    bank_id = get_bank_id()
+
+    def _op() -> Any:
+        return _get_client().retain_batch(bank_id=bank_id, items=batch_items)
+
+    try:
+        _run_in_worker(_op)
+        _set_hs_ok(True)
+        for f in pending:
+            f["synced"] = True
+        return True
+    except Exception as exc:
+        _set_hs_ok(False)
+        logger.warning("Hindsight pending sync failed: %s", exc)
+        return False
+
+
+def clear_bank() -> bool:
+    """Best-effort clear of all memories in the configured Hindsight bank (e.g. before /api/seed)."""
+    bank_id = get_bank_id()
+
+    def _clear() -> Any:
+        from hindsight_client.hindsight_client import _run_async
+
+        client = _get_client()
+        return _run_async(client._memory_api.clear_bank_memories(bank_id=bank_id))
+
+    try:
+        _run_in_worker(_clear)
+        _set_hs_ok(True)
+        return True
+    except Exception as exc:
+        logger.warning("Hindsight clear_bank skipped/failed: %s", exc)
         return False
 
 

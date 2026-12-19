@@ -565,6 +565,7 @@
           <h1>AI Chat</h1>
           <div class="muted">Ask your marketing agent anything—it recalls past campaigns and preferences.</div>
         </div>
+        <button id="btn-chat-clear" class="btn btn-secondary btn-sm">Clear chat</button>
       </div>
       <div id="err-chat" class="status-msg" role="alert"></div>
       <div class="card">
@@ -613,21 +614,40 @@
       <div class="card">
         <div class="page-header" style="margin-bottom:10px">
           <h2>Generated Script</h2>
-          <div class="row">
-            <button id="btn-script-good" class="btn btn-secondary btn-sm">Good</button>
-            <button id="btn-script-bad" class="btn btn-secondary btn-sm">Not my style</button>
-          </div>
         </div>
         <div id="script-compare-grid" class="compare-grid">
           <div id="script-col-on" class="compare-col">
-            <div class="compare-title on">Memory ON (With Hindsight Recall)</div>
+            <div class="row" style="justify-content:space-between">
+              <div class="compare-title on">Memory ON (With Hindsight Recall)</div>
+              <div class="row">
+                <button id="btn-script-on-good" class="btn btn-secondary btn-sm">Good</button>
+                <button id="btn-script-on-bad" class="btn btn-secondary btn-sm">Not my style</button>
+              </div>
+            </div>
             <div id="script-output" class="output-box muted">Your script with memory will appear here.</div>
             <div id="script-why-on" class="why-panel" style="display:none"></div>
           </div>
           <div id="script-col-off" class="compare-col">
-            <div class="compare-title">Memory OFF (No Recall)</div>
+            <div class="row" style="justify-content:space-between">
+              <div class="compare-title">Memory OFF (No Recall)</div>
+              <div class="row">
+                <button id="btn-script-off-good" class="btn btn-secondary btn-sm">Good</button>
+                <button id="btn-script-off-bad" class="btn btn-secondary btn-sm">Not my style</button>
+              </div>
+            </div>
             <div id="script-output-off" class="output-box muted">Comparison without memory will appear here.</div>
             <div id="script-why-off" class="why-panel" style="display:none"></div>
+          </div>
+        </div>
+        <div id="script-reject-modal" class="inline-modal">
+          <h2 id="script-reject-title">Why wasn't this your style?</h2>
+          <div style="margin-bottom:10px">
+            <label for="script-reject-reason">Reason (saved to memory so the agent avoids this style)</label>
+            <input id="script-reject-reason" type="text" placeholder="e.g. too salesy, we want a calm premium feel" />
+          </div>
+          <div class="row">
+            <button id="btn-script-reject-save" class="btn btn-sm">Save Feedback</button>
+            <button id="btn-script-reject-cancel" class="btn btn-secondary btn-sm">Cancel</button>
           </div>
         </div>
       </div>
@@ -670,6 +690,17 @@
         </div>
         <div id="caption-output" class="output-box muted">Your caption and hashtags will appear here.</div>
         <div id="caption-why" class="why-panel" style="display:none"></div>
+        <div id="caption-reject-modal" class="inline-modal">
+          <h2>Why wasn't this your style?</h2>
+          <div style="margin-bottom:10px">
+            <label for="caption-reject-reason">Reason (saved to memory so the agent avoids this style)</label>
+            <input id="caption-reject-reason" type="text" placeholder="e.g. too salesy, too many exclamation marks" />
+          </div>
+          <div class="row">
+            <button id="btn-caption-reject-save" class="btn btn-sm">Save Feedback</button>
+            <button id="btn-caption-reject-cancel" class="btn btn-secondary btn-sm">Cancel</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -794,13 +825,112 @@
   </main>
 
   <script>
+    const STORAGE_KEY = "cp_ui_state_v1";
     const state = {
-      lastScript: "",
+      activePage: "dashboard",
       lastScriptOn: "",
+      lastScriptOnMemories: [],
       lastScriptOff: "",
+      lastScriptOffMemories: [],
       lastCaption: "",
+      lastCaptionMemories: [],
+      chatHistory: [],
+      pendingReject: null,
       editingCampaignId: null,
     };
+
+    function persistUIState() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          activePage: state.activePage,
+          scriptTopic: $("script-topic").value,
+          scriptTone: $("script-tone").value,
+          scriptLang: $("script-lang").value,
+          scriptCompare: $("script-memory-toggle").checked,
+          lastScriptOn: state.lastScriptOn,
+          lastScriptOnMemories: state.lastScriptOnMemories,
+          lastScriptOff: state.lastScriptOff,
+          lastScriptOffMemories: state.lastScriptOffMemories,
+          captionTopic: $("caption-topic").value,
+          captionTone: $("caption-tone").value,
+          captionLang: $("caption-lang").value,
+          lastCaption: state.lastCaption,
+          lastCaptionMemories: state.lastCaptionMemories,
+          chatHistory: state.chatHistory.slice(-30),
+        }));
+      } catch (_) {}
+    }
+
+    function appendChatExchange(msg, reply, memories) {
+      const box = $("chat-box");
+      const userBubble = document.createElement("div");
+      userBubble.className = "bubble user";
+      userBubble.textContent = msg;
+      box.appendChild(userBubble);
+
+      const group = document.createElement("div");
+      group.className = "bubble-group";
+      const botBubble = document.createElement("div");
+      botBubble.className = "bubble bot";
+      botBubble.style.maxWidth = "100%";
+      botBubble.textContent = reply;
+      group.appendChild(botBubble);
+
+      const whyDiv = document.createElement("div");
+      whyDiv.className = "why-panel";
+      whyDiv.style.width = "100%";
+      renderWhyPanel(whyDiv, memories, "No memories recalled yet.");
+      group.appendChild(whyDiv);
+      box.appendChild(group);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function restoreUIState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        if (saved.scriptTopic) $("script-topic").value = saved.scriptTopic;
+        if (saved.scriptTone) $("script-tone").value = saved.scriptTone;
+        if (saved.scriptLang) $("script-lang").value = saved.scriptLang;
+        if (typeof saved.scriptCompare === "boolean") {
+          $("script-memory-toggle").checked = saved.scriptCompare;
+        }
+        if (saved.lastScriptOn) {
+          state.lastScriptOn = saved.lastScriptOn;
+          state.lastScriptOnMemories = saved.lastScriptOnMemories || [];
+          $("script-output").className = "output-box";
+          $("script-output").textContent = state.lastScriptOn;
+          renderWhyPanel($("script-why-on"), state.lastScriptOnMemories, "No memories recalled yet.");
+        }
+        if (saved.lastScriptOff) {
+          state.lastScriptOff = saved.lastScriptOff;
+          state.lastScriptOffMemories = saved.lastScriptOffMemories || [];
+          $("script-output-off").className = "output-box";
+          $("script-output-off").textContent = state.lastScriptOff;
+          renderWhyPanel($("script-why-off"), state.lastScriptOffMemories, "Memory OFF — recall skipped.");
+        }
+        if (saved.captionTopic) $("caption-topic").value = saved.captionTopic;
+        if (saved.captionTone) $("caption-tone").value = saved.captionTone;
+        if (saved.captionLang) $("caption-lang").value = saved.captionLang;
+        if (saved.lastCaption) {
+          state.lastCaption = saved.lastCaption;
+          state.lastCaptionMemories = saved.lastCaptionMemories || [];
+          $("caption-output").className = "output-box";
+          $("caption-output").textContent = state.lastCaption;
+          renderWhyPanel($("caption-why"), state.lastCaptionMemories, "No memories recalled yet.");
+        }
+        if (Array.isArray(saved.chatHistory) && saved.chatHistory.length) {
+          state.chatHistory = saved.chatHistory;
+          state.chatHistory.forEach((item) => {
+            appendChatExchange(item.msg, item.reply, item.memories || []);
+          });
+        }
+        if (saved.activePage && document.getElementById(`page-${saved.activePage}`)) {
+          state.activePage = saved.activePage;
+        }
+      } catch (_) {}
+    }
 
     const $ = (id) => document.getElementById(id);
 
@@ -963,6 +1093,8 @@
         whyDiv.style.width = "100%";
         renderWhyPanel(whyDiv, res.memories, "No memories recalled yet.");
         group.appendChild(whyDiv);
+        state.chatHistory.push({ msg, reply: res.text, memories: res.memories || [] });
+        persistUIState();
       } catch (err) {
         group.remove();
         showStatus("chat", err.message);
@@ -972,15 +1104,23 @@
       }
     }
 
+    function clearChat() {
+      state.chatHistory = [];
+      $("chat-box").innerHTML = '<div class="bubble bot">Ask me what to film next, which hook style works best, or how to position your next campaign.</div>';
+      showStatus("chat", "");
+      persistUIState();
+    }
+
     function syncScriptCompareLayout() {
       const compare = $("script-memory-toggle").checked;
       $("script-col-on").style.display = compare ? "flex" : "none";
       $("script-compare-grid").classList.toggle("single", !compare);
-      state.lastScript = compare ? (state.lastScriptOn || state.lastScriptOff) : state.lastScriptOff;
+      persistUIState();
     }
 
     async function generateScript() {
       showStatus("script", "");
+      $("script-reject-modal").classList.remove("open");
       const btn = $("btn-gen-script");
       const outOn = $("script-output");
       const outOff = $("script-output-off");
@@ -1002,7 +1142,7 @@
         $("script-why-on").style.display = "none";
         $("script-why-off").style.display = "none";
         try {
-          const [resOn, resOff] = await Promise.all([
+          const [resOnSettled, resOffSettled] = await Promise.allSettled([
             api("/api/script", {
               method: "POST",
               body: JSON.stringify({ ...basePayload, use_memory: true }),
@@ -1012,20 +1152,34 @@
               body: JSON.stringify({ ...basePayload, use_memory: false }),
             }),
           ]);
-          state.lastScriptOn = resOn.text;
-          state.lastScriptOff = resOff.text;
-          state.lastScript = resOn.text;
-          outOn.className = "output-box";
-          outOn.textContent = resOn.text;
-          renderWhyPanel($("script-why-on"), resOn.memories, "No memories recalled yet.");
 
-          outOff.className = "output-box";
-          outOff.textContent = resOff.text;
-          renderWhyPanel($("script-why-off"), resOff.memories, "Memory OFF — recall skipped.");
-        } catch (err) {
-          outOn.textContent = "Could not generate script.";
-          outOff.textContent = "Could not generate script.";
-          showStatus("script", err.message);
+          const errs = [];
+          if (resOnSettled.status === "fulfilled") {
+            const resOn = resOnSettled.value;
+            state.lastScriptOn = resOn.text;
+            state.lastScriptOnMemories = resOn.memories || [];
+            outOn.className = "output-box";
+            outOn.textContent = resOn.text;
+            renderWhyPanel($("script-why-on"), state.lastScriptOnMemories, "No memories recalled yet.");
+          } else {
+            outOn.textContent = "Could not generate script.";
+            errs.push(`Memory ON: ${resOnSettled.reason.message}`);
+          }
+
+          if (resOffSettled.status === "fulfilled") {
+            const resOff = resOffSettled.value;
+            state.lastScriptOff = resOff.text;
+            state.lastScriptOffMemories = resOff.memories || [];
+            outOff.className = "output-box";
+            outOff.textContent = resOff.text;
+            renderWhyPanel($("script-why-off"), state.lastScriptOffMemories, "Memory OFF — recall skipped.");
+          } else {
+            outOff.textContent = "Could not generate script.";
+            errs.push(`Memory OFF: ${resOffSettled.reason.message}`);
+          }
+
+          if (errs.length) showStatus("script", errs.join("\n"));
+          persistUIState();
         } finally {
           btn.disabled = false;
         }
@@ -1039,10 +1193,11 @@
             body: JSON.stringify({ ...basePayload, use_memory: false }),
           });
           state.lastScriptOff = resOff.text;
-          state.lastScript = resOff.text;
+          state.lastScriptOffMemories = resOff.memories || [];
           outOff.className = "output-box";
           outOff.textContent = resOff.text;
-          renderWhyPanel($("script-why-off"), resOff.memories, "Memory OFF — recall skipped.");
+          renderWhyPanel($("script-why-off"), state.lastScriptOffMemories, "Memory OFF — recall skipped.");
+          persistUIState();
         } catch (err) {
           outOff.textContent = "Could not generate script.";
           showStatus("script", err.message);
@@ -1054,6 +1209,7 @@
 
     async function generateCaption() {
       showStatus("caption", "");
+      $("caption-reject-modal").classList.remove("open");
       const btn = $("btn-gen-caption");
       const out = $("caption-output");
       btn.disabled = true;
@@ -1070,9 +1226,11 @@
           }),
         });
         state.lastCaption = res.text;
+        state.lastCaptionMemories = res.memories || [];
         out.className = "output-box";
         out.textContent = res.text;
-        renderWhyPanel($("caption-why"), res.memories, "No memories recalled yet.");
+        renderWhyPanel($("caption-why"), state.lastCaptionMemories, "No memories recalled yet.");
+        persistUIState();
       } catch (err) {
         out.textContent = "Could not generate caption.";
         showStatus("caption", err.message);
@@ -1081,18 +1239,8 @@
       }
     }
 
-    async function sendFeedback(page, kind, text, liked) {
+    async function submitFeedbackRequest(page, kind, text, liked, reason) {
       showStatus(page, "");
-      if (!text) {
-        showStatus(page, `Generate a ${kind} first before sending feedback.`);
-        return;
-      }
-      let reason = "matched brand voice";
-      if (!liked) {
-        const entered = window.prompt("Why wasn't this your style?");
-        if (entered === null) return;
-        reason = entered.trim() || "did not match brand style";
-      }
       try {
         await api("/api/feedback", {
           method: "POST",
@@ -1102,6 +1250,43 @@
       } catch (err) {
         showStatus(page, err.message);
       }
+    }
+
+    function openRejectModal(page, kind, text, label) {
+      showStatus(page, "");
+      if (!text) {
+        showStatus(page, `Generate a ${kind} first before sending feedback.`);
+        return;
+      }
+      state.pendingReject = { page, kind, text };
+      if (page === "script") {
+        $("script-reject-title").textContent = `Why wasn't this ${label} script your style?`;
+        $("script-reject-reason").value = "";
+        $("script-reject-modal").classList.add("open");
+        $("script-reject-reason").focus();
+      } else {
+        $("caption-reject-reason").value = "";
+        $("caption-reject-modal").classList.add("open");
+        $("caption-reject-reason").focus();
+      }
+    }
+
+    async function saveRejectModal(page) {
+      const pending = state.pendingReject;
+      if (!pending || pending.page !== page) return;
+      const input = $(`${page}-reject-reason`);
+      const reason = input.value.trim() || "did not match brand style";
+      $(`${page}-reject-modal`).classList.remove("open");
+      state.pendingReject = null;
+      await submitFeedbackRequest(pending.page, pending.kind, pending.text, false, reason);
+    }
+
+    function sendGoodFeedback(page, kind, text) {
+      if (!text) {
+        showStatus(page, `Generate a ${kind} first before sending feedback.`);
+        return;
+      }
+      submitFeedbackRequest(page, kind, text, true, "matched brand voice");
     }
 
     async function copyCaption() {
@@ -1332,12 +1517,14 @@
     }
 
     function showPage(pageName) {
+      state.activePage = pageName;
       document.querySelectorAll(".nav-btn").forEach((b) => {
         b.classList.toggle("active", b.dataset.page === pageName);
       });
       document.querySelectorAll(".page").forEach((p) => {
         p.classList.toggle("active", p.id === `page-${pageName}`);
       });
+      persistUIState();
       if (pageName === "dashboard") loadDashboard();
       if (pageName === "analytics") loadAnalytics();
       if (pageName === "memory") loadMemory();
@@ -1359,17 +1546,38 @@
 
     $("btn-seed").addEventListener("click", loadSeed);
     $("btn-chat-send").addEventListener("click", sendChat);
+    $("btn-chat-clear").addEventListener("click", clearChat);
     $("chat-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") sendChat();
     });
     $("btn-gen-script").addEventListener("click", generateScript);
     $("script-memory-toggle").addEventListener("change", syncScriptCompareLayout);
-    $("btn-script-good").addEventListener("click", () => sendFeedback("script", state.lastScript, true));
-    $("btn-script-bad").addEventListener("click", () => sendFeedback("script", state.lastScript, false));
+    $("btn-script-on-good").addEventListener("click", () => sendGoodFeedback("script", "script", state.lastScriptOn));
+    $("btn-script-on-bad").addEventListener("click", () => openRejectModal("script", "script", state.lastScriptOn, "Memory ON"));
+    $("btn-script-off-good").addEventListener("click", () => sendGoodFeedback("script", "script", state.lastScriptOff));
+    $("btn-script-off-bad").addEventListener("click", () => openRejectModal("script", "script", state.lastScriptOff, "Memory OFF"));
+    $("btn-script-reject-save").addEventListener("click", () => saveRejectModal("script"));
+    $("btn-script-reject-cancel").addEventListener("click", () => {
+      $("script-reject-modal").classList.remove("open");
+      state.pendingReject = null;
+    });
+    $("script-reject-reason").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveRejectModal("script");
+      if (e.key === "Escape") $("btn-script-reject-cancel").click();
+    });
     $("btn-gen-caption").addEventListener("click", generateCaption);
     $("btn-caption-copy").addEventListener("click", copyCaption);
-    $("btn-caption-good").addEventListener("click", () => sendFeedback("caption", state.lastCaption, true));
-    $("btn-caption-bad").addEventListener("click", () => sendFeedback("caption", state.lastCaption, false));
+    $("btn-caption-good").addEventListener("click", () => sendGoodFeedback("caption", "caption", state.lastCaption));
+    $("btn-caption-bad").addEventListener("click", () => openRejectModal("caption", "caption", state.lastCaption, "Caption"));
+    $("btn-caption-reject-save").addEventListener("click", () => saveRejectModal("caption"));
+    $("btn-caption-reject-cancel").addEventListener("click", () => {
+      $("caption-reject-modal").classList.remove("open");
+      state.pendingReject = null;
+    });
+    $("caption-reject-reason").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") saveRejectModal("caption");
+      if (e.key === "Escape") $("btn-caption-reject-cancel").click();
+    });
     $("btn-refresh-insights").addEventListener("click", loadAnalytics);
     $("btn-save-brand").addEventListener("click", saveBrand);
     $("btn-add-campaign").addEventListener("click", addCampaign);
@@ -1383,7 +1591,9 @@
       if (btn) openResultsModal(btn.dataset.enterResults, btn.dataset.campName);
     });
 
-    loadDashboard();
+    restoreUIState();
+    syncScriptCompareLayout();
+    showPage(state.activePage);
   </script>
 </body>
 </html>

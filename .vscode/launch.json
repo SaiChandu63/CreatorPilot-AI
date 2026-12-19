@@ -6,20 +6,9 @@
       "type": "debugpy",
       "request": "launch",
       "python": "${workspaceFolder}\\creatorpilot\\.venv\\Scripts\\python.exe",
-      "module": "uvicorn",
+      "program": "${workspaceFolder}\\creatorpilot\\run.py",
       "args": [
-        "main:app",
-        "--app-dir",
-        "creatorpilot",
-        "--reload",
-        "--reload-dir",
-        "creatorpilot",
-        "--reload-exclude",
-        "data.json",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8000"
+        "--no-reload"
       ],
       "justMyCode": true
     }

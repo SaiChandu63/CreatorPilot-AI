@@ -6,20 +6,7 @@
       "type": "shell",
       "command": "${workspaceFolder}\\creatorpilot\\.venv\\Scripts\\python.exe",
       "args": [
-        "-m",
-        "uvicorn",
-        "main:app",
-        "--app-dir",
-        "creatorpilot",
-        "--reload",
-        "--reload-dir",
-        "creatorpilot",
-        "--reload-exclude",
-        "data.json",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8000"
+        "${workspaceFolder}\\creatorpilot\\run.py"
       ],
       "isBackground": true,
       "problemMatcher": {
@@ -29,7 +16,7 @@
         },
         "background": {
           "activeOnStart": true,
-          "beginsPattern": "Will watch for changes",
+          "beginsPattern": "Started reloader process|Waiting for application startup",
           "endsPattern": "Application startup complete"
         }
       },
